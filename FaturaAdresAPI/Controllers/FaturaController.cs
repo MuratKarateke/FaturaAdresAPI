@@ -1,13 +1,15 @@
-﻿using FaturaAdresAPI.Models;
-using Microsoft.AspNetCore.Http;
-using Microsoft.AspNetCore.Http.HttpResults;
-using Microsoft.AspNetCore.Mvc;
-using System.Text.RegularExpressions;
-using UglyToad.PdfPig;
-using UglyToad.PdfPig.Content;
-using System.Text;
+﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using UglyToad.PdfPig;
+using UglyToad.PdfPig.Content;
+using FaturaAdresAPI.Models;
 
 namespace FaturaAdresAPI.Controllers
 {
@@ -25,87 +27,160 @@ namespace FaturaAdresAPI.Controllers
         [HttpPost("yukle")]
         public async Task<IActionResult> FaturaYukle(IFormFile dosya)
         {
+            // Dosya boş kontrol
             if (dosya == null || dosya.Length == 0)
                 return BadRequest("Lütfen geçerli bir dosya seçiniz.");
 
-            // PDF'den metin çıkarma
+            // ========== 1. PDF'den metin çıkarma ==========
             string TumMetin = "";
-            using (var stream = new MemoryStream())
+            try
             {
-                await dosya.CopyToAsync(stream);
-                var StreamByte = stream.ToArray();
-                using var belge = PdfDocument.Open(StreamByte);
-                foreach (Page sayfa in belge.GetPages())
+                using (MemoryStream stream = new MemoryStream())
                 {
-                    TumMetin += sayfa.Text + " ";
+                    await dosya.CopyToAsync(stream);
+                    stream.Position = 0;
+                    // PdfPig kullanarak PDF dosyasını açıyoruz
+                    using PdfDocument belge = PdfDocument.Open(stream);
+                    foreach (Page sayfa in belge.GetPages())
+                    {
+                        // Sayfa boşsa veya metin içermiyorsa atla
+                        if (sayfa?.Text != null)
+                        {
+                            TumMetin += sayfa.Text + " ";
+                        }
+                    }
                 }
             }
+            catch (Exception ex)
+            {
+                // PDF açılamadıysa veya okunamadıysa hata döndür
+                return BadRequest($"PDF dosyası okunamadı: {ex.Message}. Dosyanın geçerli bir PDF olduğundan emin olunuz.");
+            }
 
-            // Veritabanındaki ilçe kayıtlarını al (alternatif adlar dahil)
-            var ilceler = _context.TblIlcelers.ToList();
+            // ========== 1.5 Metni Kontrol Et ==========
+            // Eğer PDF resim tabanlıysa veya seçilemez metin içeriyorsa uyarı ver
+            if (string.IsNullOrWhiteSpace(TumMetin))
+            {
+                return BadRequest("PDF dosyasından metin çıkarılamadı. Lütfen metin içeren bir PDF dosyası yükleyiniz. " +
+                                 "(Resim tabanlı PDF'ler desteklenmemektedir. OCR gereklidir.)");
+            }
 
-            // Normalize edilmiş metin: büyük harf, diakritik kaldır, fazla boşluk temizleme
+            // ========== 2. Veritabanından ilçe listesi alma ==========
+            // Tüm ilçeleri memo'ya alıyoruz (tekrarlayan veritabanı sorgulamaktan kaçınmak için)
+            List<TblIlceler> ilceler = _context.TblIlcelers.ToList();
+
+            // ========== 3. Metni normalize etme ==========
+            // Metni normalize ediyoruz:
+            // - Diakritikleri kaldırıyoruz (Ü->U, ş->s gibi)
+            // - Büyük harfe çeviriyoruz
+            // - Adres eki kelimeleri (Cadde, Sokak vb) çıkarıyoruz
+            // - Fazla boşlukları temizliyoruz
             string metinNorm = NormalizeForSearch(TumMetin);
 
-            // Metinden alınabilecek kelime tokenları (sadece harf dizileri)
-            var metinTokens = Regex.Matches(metinNorm, @"\p{L}+")
+            // ========== 4. Metin tokenları oluşturma ==========
+            // Metni kelimelere ayırıyoruz (sadece harflerden oluşan parçalar)
+            // Bu, ilçe adlarının kelimeleriyle eşleştirme yapmamızı sağlar
+            string[] metinTokens = Regex.Matches(metinNorm, @"\p{L}+")
                                    .Cast<Match>()
                                    .Select(m => m.Value)
                                    .ToArray();
 
-            string bulunanIlce = null;
+            string? bulunanIlce = null;
             double bestScore = 0;
 
-            // Her ilçe için alias (ana ad + yedek ad + pAdres gibi) listesi oluştur
-            foreach (var ilce in ilceler)
+            // ========== 5. ADRES Alanı Yakınında Arama ==========
+            // Faturalarda "ADRES" yazısı varsa, onun yakınında ilçe adı aratıyoruz
+            // Bu, çoğu faturada adres bölümünün belirli bir bölümde olduğundan yararlanır
+            if (metinNorm.Contains("ADRES"))
             {
-                if (string.IsNullOrWhiteSpace(ilce.IlceAdi))
-                    continue;
-
-                var aliases = new List<string>();
-                aliases.Add(ilce.IlceAdi);
-                if (!string.IsNullOrWhiteSpace(ilce.YedekAdi)) aliases.Add(ilce.YedekAdi);
-                if (!string.IsNullOrWhiteSpace(ilce.PAdres)) aliases.Add(ilce.PAdres);
-
-                // Normalize edilmiş alias listesi
-                var aliasesNorm = aliases.Select(a => NormalizeForSearch(a)).Distinct().ToArray();
-
-                // 1) Tam substring kontrolü (en güçlü sinyal)
-                foreach (var a in aliasesNorm)
+                int windowBefore = 50;      // ADRES'ten 50 karakter öncesi
+                int windowAfter = 150;      // ADRES'ten 150 karakter sonrası
+                int index = metinNorm.IndexOf("ADRES");
+                
+                while (index != -1 && string.IsNullOrWhiteSpace(bulunanIlce))
                 {
-                    if (string.IsNullOrWhiteSpace(a)) continue;
-                    if (metinNorm.Contains(a))
+                    // ADRES etrafından bir pencere kesiyoruz
+                    int start = Math.Max(0, index - windowBefore);
+                    int length = Math.Min(windowBefore + windowAfter + 5, metinNorm.Length - start);
+                    string context = metinNorm.Substring(start, length);
+
+                    // Veritabanındaki her ilçeyi kontrol ediyoruz
+                    foreach (TblIlceler ilce in ilceler)
                     {
-                        // çok yüksek skor ver ve seç
-                        double score = 100;
-                        if (score > bestScore)
+                        if (string.IsNullOrWhiteSpace(ilce.IlceAdi))
+                            continue;
+
+                        // İlçe adının tüm varyasyonlarını (ana ad, yedek ad, P adresi) toplayıyoruz
+                        List<string> aliases = new List<string> { ilce.IlceAdi };
+                        if (!string.IsNullOrWhiteSpace(ilce.YedekAdi)) 
+                            aliases.Add(ilce.YedekAdi);
+                        if (!string.IsNullOrWhiteSpace(ilce.PAdres)) 
+                            aliases.Add(ilce.PAdres);
+
+                        // Her varyasyonu normalize ediyoruz
+                        string[] aliasesNorm = aliases.Select(a => NormalizeForSearch(a)).Distinct().ToArray();
+
+                        // ADRES bölgesinde ilçe adını arıyoruz
+                        foreach (string a in aliasesNorm)
                         {
-                            bestScore = score;
-                            bulunanIlce = ilce.IlceAdi;
+                            if (string.IsNullOrWhiteSpace(a) || a.Length < 3) 
+                                continue;
+                            
+                            // Boşluk kontrolü yaparak kesin eşleşme arıyoruz
+                            // Örn: "TUT" → "ADIYAMAN" içinde yanlışlıkla bulunmasını engelliyoruz
+                            if (context.Contains(" " + a + " ") || 
+                                context.Contains(" " + a) || 
+                                context.EndsWith(a))
+                            {
+                                bulunanIlce = ilce.IlceAdi;
+                                bestScore = 100;  // ADRES yakınında bulunan = en yüksek güven
+                                break;
+                            }
                         }
+
+                        if (!string.IsNullOrWhiteSpace(bulunanIlce))
+                            break;
                     }
+
+                    if (!string.IsNullOrWhiteSpace(bulunanIlce))
+                        break;
+
+                    // Diğer ADRES bulunuşlarını da kontrol et
+                    index = metinNorm.IndexOf("ADRES", index + 1);
                 }
+            }
 
-                // 2) N-gram / token-sequence karşılaştırması: çok kelimeli ilçe adları için
-                foreach (var a in aliasesNorm)
+            // ========== 6. Üç Aşamalı Genel Arama (ADRES bulunmadıysa) ==========
+            if (string.IsNullOrWhiteSpace(bulunanIlce))
+            {
+                // --- AŞAMA 1: Tam Kelime Eşleşmesi (en yüksek güven) ---
+                // Word boundary ile ilçe adını arıyoruz (sadece tam kelimeler)
+                foreach (TblIlceler ilce in ilceler)
                 {
-                    if (string.IsNullOrWhiteSpace(a)) continue;
-                    var aliasTokens = Regex.Matches(a, @"\p{L}+")
-                                           .Cast<Match>()
-                                           .Select(m => m.Value)
-                                           .ToArray();
-                    if (aliasTokens.Length == 0) continue;
+                    if (string.IsNullOrWhiteSpace(ilce.IlceAdi))
+                        continue;
 
-                    // sliding window over metinTokens with same length as aliasTokens (and +/-1)
-                    for (int window = Math.Max(1, aliasTokens.Length - 1); window <= aliasTokens.Length + 1; window++)
+                    List<string> aliases = new List<string>();
+                    aliases.Add(ilce.IlceAdi);
+                    if (!string.IsNullOrWhiteSpace(ilce.YedekAdi)) 
+                        aliases.Add(ilce.YedekAdi);
+                    if (!string.IsNullOrWhiteSpace(ilce.PAdres)) 
+                        aliases.Add(ilce.PAdres);
+
+                    string[] aliasesNorm = aliases.Select(a => NormalizeForSearch(a)).Distinct().ToArray();
+
+                    foreach (string a in aliasesNorm)
                     {
-                        if (window > metinTokens.Length) break;
-                        for (int start = 0; start + window <= metinTokens.Length; start++)
+                        // Kısa kelimeleri (4 karakterden az) atlıyoruz (hatalı eşleşme riski)
+                        if (string.IsNullOrWhiteSpace(a) || a.Length < 4) 
+                            continue;
+                        
+                        // Regex word boundary kullanarak tam kelime arıyoruz
+                        // Örn: "SEYHAN" bulur ama "SEYHANDA" bulur (TAM kelime olmalı)
+                        string pattern = @"\b" + Regex.Escape(a) + @"\b";
+                        if (Regex.IsMatch(metinNorm, pattern))
                         {
-                            var slice = metinTokens.Skip(start).Take(window).ToArray();
-                            var sliceJoined = string.Join(" ", slice);
-                            // score calculation
-                            double score = ComputeAliasScore(a, sliceJoined);
+                            double score = 100;
                             if (score > bestScore)
                             {
                                 bestScore = score;
@@ -113,56 +188,151 @@ namespace FaturaAdresAPI.Controllers
                             }
                         }
                     }
+
+                    // Eğer tam eşleşme bulduysak diğer ilçeleri kontrol etmeye gerek yok
+                    if (bestScore == 100)
+                        break;
                 }
 
-                // 3) Token bazlı yakın eşleşme: her alias ile tek token karşılaştırmaları
-                foreach (var a in aliasesNorm)
+                // --- AŞAMA 2: Uzun Substring Eşleşmesi (orta güven) ---
+                // Kısa olmayan (5+ karakter) ilçe adı substring'i içinde aradığımız metin
+                if (bestScore < 95)
                 {
-                    if (string.IsNullOrWhiteSpace(a)) continue;
-                    foreach (var t in metinTokens)
+                    foreach (TblIlceler ilce in ilceler)
                     {
-                        double score = ComputeAliasScore(a, t);
-                        if (score > bestScore)
+                        if (string.IsNullOrWhiteSpace(ilce.IlceAdi))
+                            continue;
+
+                        List<string> aliases = new List<string>();
+                        aliases.Add(ilce.IlceAdi);
+                        if (!string.IsNullOrWhiteSpace(ilce.YedekAdi)) 
+                            aliases.Add(ilce.YedekAdi);
+                        if (!string.IsNullOrWhiteSpace(ilce.PAdres)) 
+                            aliases.Add(ilce.PAdres);
+
+                        string[] aliasesNorm = aliases.Select(a => NormalizeForSearch(a)).Distinct().ToArray();
+
+                        foreach (string a in aliasesNorm)
                         {
-                            bestScore = score;
-                            bulunanIlce = ilce.IlceAdi;
+                            // Minimum 5 karakter arıyoruz (çok kısa substring'lerden kaçınmak için)
+                            if (string.IsNullOrWhiteSpace(a) || a.Length < 5) 
+                                continue;
+                            
+                            if (metinNorm.Contains(a))
+                            {
+                                double score = 95;
+                                if (score > bestScore)
+                                {
+                                    bestScore = score;
+                                    bulunanIlce = ilce.IlceAdi;
+                                }
+                            }
+                        }
+
+                        // Eğer uzun substring bulduysak, diğer aşamaya geçmeyiz
+                        if (bestScore >= 95)
+                            break;
+                    }
+                }
+
+                // --- AŞAMA 3: Fuzzy Matching (son çare, en düşük güven) ---
+                // Tam eşleşme olmasa da benzemiş kelime tokenları arıyoruz
+                if (bestScore < 85)
+                {
+                    foreach (TblIlceler ilce in ilceler)
+                    {
+                        if (string.IsNullOrWhiteSpace(ilce.IlceAdi))
+                            continue;
+
+                        List<string> aliases = new List<string>();
+                        aliases.Add(ilce.IlceAdi);
+                        if (!string.IsNullOrWhiteSpace(ilce.YedekAdi)) 
+                            aliases.Add(ilce.YedekAdi);
+                        if (!string.IsNullOrWhiteSpace(ilce.PAdres)) 
+                            aliases.Add(ilce.PAdres);
+
+                        string[] aliasesNorm = aliases.Select(a => NormalizeForSearch(a)).Distinct().ToArray();
+
+                        foreach (string a in aliasesNorm)
+                        {
+                            if (string.IsNullOrWhiteSpace(a) || a.Length < 5) 
+                                continue;
+                            
+                            // İlçe adını kelimelere bölerek her birini metinde ararız
+                            string[] aliasTokens = Regex.Matches(a, @"\p{L}+")
+                                                   .Cast<Match>()
+                                                   .Select(m => m.Value)
+                                                   .ToArray();
+                            
+                            if (aliasTokens.Length == 0) 
+                                continue;
+
+                            // Her kelimeyi metin tokenlarında tam olarak arıyoruz
+                            foreach (string aliasToken in aliasTokens)
+                            {
+                                // Minimum 5 karakter gerekli (kısa kelimelerde yanlış eşleşme riski)
+                                if (aliasToken.Length >= 5 && metinTokens.Contains(aliasToken))
+                                {
+                                    double score = 90;
+                                    if (score > bestScore)
+                                    {
+                                        bestScore = score;
+                                        bulunanIlce = ilce.IlceAdi;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
 
-            // Kabul eşiği: yeterince iyi skor yoksa "Adres Bulunamadı"
+            // ========== 7. Sonuç Kontrolü ==========
+            // Eğer hiç eşleşme bulunamadıysa veya skor çok düşükse "Bulunamadı" dönersiniz
             if (bestScore < 70)
                 bulunanIlce = "Adres Bulunamadı";
 
-            // Hizmet bölgesi, ilçe ve il bilgilerini güvenli şekilde al
-            // EF Core string.Equals(..., StringComparison) çevirmez -> ToUpper() ile karşılaştırma yapıyoruz.
-            var bulunanIlceKey = (bulunanIlce ?? "").Trim().ToUpper();
-            var hizmetBolgesi = _context.TblHizmetbolgeleris
-                .FirstOrDefault(h => !string.IsNullOrWhiteSpace(h.IlceAdi) && h.IlceAdi.Trim().ToUpper() == bulunanIlceKey);
+            // ========== 8. Bulunan İlçeye Ait İl ve Şube Bilgisini Alma ==========
+            // Bulunan ilçe adından hareketle, hizmet bölgesi ve ili buluyoruz
+            string bulunanIlceKey = (bulunanIlce ?? "").Trim().ToUpper();
+            
+            TblHizmetbolgeleri? hizmetBolgesi = _context.TblHizmetbolgeleris
+                .FirstOrDefault(h => !string.IsNullOrWhiteSpace(h.IlceAdi) && 
+                                     h.IlceAdi.Trim().ToUpper() == bulunanIlceKey);
 
             int? atanacakSubeId = hizmetBolgesi?.SubeId;
 
-            var ilceBilgisi = _context.TblIlcelers
-                .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.IlceAdi) && x.IlceAdi.Trim().ToUpper() == bulunanIlceKey);
+            TblIlceler? ilceBilgisi = _context.TblIlcelers
+                .FirstOrDefault(x => !string.IsNullOrWhiteSpace(x.IlceAdi) && 
+                                     x.IlceAdi.Trim().ToUpper() == bulunanIlceKey);
 
-            var ilBilgisi = ilceBilgisi != null
+            // İlçe bulunmuşsa, ona ait ili buluyoruz
+            TblIller? ilBilgisi = ilceBilgisi != null
                 ? _context.TblIllers.FirstOrDefault(i => i.Id == ilceBilgisi.IlId)
                 : null;
 
             string ilAdi = ilBilgisi?.IlAdi ?? "Bilinmiyor";
 
-            var yeniKayit = new TblFaturalar
+            // ========== 9. Veritabanına Fatura Kaydı Ekleme ==========
+            try
             {
-                FaturaNo = dosya.FileName,
-                AdresMetni = $"{bulunanIlce}/{ilAdi}",
-                AtananSubeId = atanacakSubeId,
-                KayitTarihi = DateTime.Now
-            };
+                TblFaturalar yeniKayit = new TblFaturalar
+                {
+                    FaturaNo = dosya.FileName,
+                    AdresMetni = $"{bulunanIlce}/{ilAdi}",
+                    AtananSubeId = atanacakSubeId,
+                    KayitTarihi = DateTime.Now
+                };
 
-            _context.TblFaturalars.Add(yeniKayit);
-            await _context.SaveChangesAsync();
+                _context.TblFaturalars.Add(yeniKayit);
+                await _context.SaveChangesAsync();
+            }
+            catch (Exception ex)
+            {
+                // Veritabanı işlemi başarısız olursa hata döndür
+                return StatusCode(500, $"Fatura kaydı veritabanına eklenemedi: {ex.Message}");
+            }
 
+            // ========== 10. Başarılı Yanıt Dönerme ==========
             return Ok(new
             {
                 FaturaAdi = dosya.FileName,
@@ -173,93 +343,60 @@ namespace FaturaAdresAPI.Controllers
             });
         }
 
-        // Skor hesaplama: tam eşleşme, contains, Levenshtein temelli yakınlık
-        private static double ComputeAliasScore(string aliasNorm, string candidateNorm)
-        {
-            if (string.IsNullOrWhiteSpace(aliasNorm) || string.IsNullOrWhiteSpace(candidateNorm))
-                return 0;
-
-            // Tam eşleşme
-            if (aliasNorm == candidateNorm) return 100;
-
-            // Alias içinde candidate veya tam tersi
-            if (aliasNorm.Contains(candidateNorm) || candidateNorm.Contains(aliasNorm))
-            {
-                return 90;
-            }
-
-            // Levenshtein normalleştirilmiş skor: 0..100 (küçük mesafe = yüksek skor)
-            int dist = LevenshteinDistance(aliasNorm, candidateNorm);
-            int maxLen = Math.Max(aliasNorm.Length, candidateNorm.Length);
-            if (maxLen == 0) return 0;
-            double normalized = (double)dist / maxLen; // 0 iyi, 1 kötü
-            double score = 100 * (1 - normalized);
-
-            // Kısa kelimeler için sertleşme (yanlış pozitifleri azalt)
-            if (Math.Min(aliasNorm.Length, candidateNorm.Length) <= 3 && score < 85)
-                score -= 15;
-
-            return Math.Max(0, Math.Min(100, score));
-        }
-
-        // Normalize: büyük harf, diakritik kaldır, kısa ilçe eklerini temizle, fazla boşlukları azalt
+        // ========== Metin Normalizasyonu ==========
+        /// <summary>
+        /// Metni arama için hazır hale getiriyor:
+        /// 1. Diakritikleri kaldırır (Ü→U, ş→s, ç→c vb.)
+        /// 2. Tüm harfleri büyüğe çevirir
+        /// 3. Adres eki kelimeleri çıkarır (Cadde, Sokak, Mahalle vb.)
+        /// 4. Fazla boşlukları temizler
+        /// </summary>
         private static string NormalizeForSearch(string input)
         {
             if (string.IsNullOrWhiteSpace(input))
                 return string.Empty;
 
-            var withoutDiacritics = RemoveDiacritics(input);
-            var upper = withoutDiacritics.ToUpperInvariant();
+            // Adım 1: Diakritikleri kaldır
+            string withoutDiacritics = RemoveDiacritics(input);
+            // Adım 2: Büyük harfe çevir
+            string upper = withoutDiacritics.ToUpperInvariant();
 
-            // Yaygın kısaltma/ekleri temizle (MAH, MH, CAD, SOK, SK vb.)
-            // DİKKAT: Burada regex desenindeki kaçışlar geçerli olmalı — '\.' ile nokta escape edilmiştir.
+            // Adım 3: Gereksiz adres eklerini kaldır
+            // Bu kelimeler ilçe adında olmayıp, adres tarifinde kullanılır
             upper = Regex.Replace(upper, @"\b(MAHALLE(SI)?|MH\.?|MAH\.?|CADDE|CAD\.?|CD\.?|SOKAK|SOK\.?|SK\.?|CAD|KMH|K\.MH)\b", " ");
 
-            // Tekrarlı boşlukları temizle
-            var collapsed = Regex.Replace(upper, @"\s+", " ").Trim();
+            // Adım 4: Fazla boşlukları temizle
+            string collapsed = Regex.Replace(upper, @"\s+", " ").Trim();
             return collapsed;
         }
 
-        // Diakritik kaldırma (Ş->S, İ->I vb.)
+        // ========== Diakritik Kaldırma ==========
+        /// <summary>
+        /// Türkçe karakterleri İngilizce eşdeğerlerine dönüştürür.
+        /// Örn: Ü→U, ş→s, ç→c, ğ→g, ı→i, ö→o
+        /// Unicode FormD ayrıştırmasını kullanarak yapar.
+        /// </summary>
         private static string RemoveDiacritics(string text)
         {
             if (string.IsNullOrEmpty(text))
                 return text;
 
-            var normalized = text.Normalize(NormalizationForm.FormD);
-            var sb = new StringBuilder();
-            foreach (var ch in normalized)
+            // FormD: Karakteri base + combining marks olarak ayrıştırır
+            string normalized = text.Normalize(NormalizationForm.FormD);
+            StringBuilder sb = new StringBuilder();
+            
+            foreach (char ch in normalized)
             {
-                var uc = CharUnicodeInfo.GetUnicodeCategory(ch);
+                // Combining mark'ları (diakritikleri) atlıyoruz
+                UnicodeCategory uc = CharUnicodeInfo.GetUnicodeCategory(ch);
                 if (uc != UnicodeCategory.NonSpacingMark)
                 {
                     sb.Append(ch);
                 }
             }
+            
+            // FormC: Sonucu tekrar bileşik forma dönüştürürüz
             return sb.ToString().Normalize(NormalizationForm.FormC);
-        }
-
-        // Levenshtein (basit)
-        private static int LevenshteinDistance(string a, string b)
-        {
-            if (string.IsNullOrEmpty(a)) return string.IsNullOrEmpty(b) ? 0 : b.Length;
-            if (string.IsNullOrEmpty(b)) return a.Length;
-
-            int[,] d = new int[a.Length + 1, b.Length + 1];
-            for (int i = 0; i <= a.Length; i++) d[i, 0] = i;
-            for (int j = 0; j <= b.Length; j++) d[0, j] = j;
-
-            for (int i = 1; i <= a.Length; i++)
-            {
-                for (int j = 1; j <= b.Length; j++)
-                {
-                    int cost = a[i - 1] == b[j - 1] ? 0 : 1;
-                    d[i, j] = Math.Min(
-                        Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1),
-                        d[i - 1, j - 1] + cost);
-                }
-            }
-            return d[a.Length, b.Length];
         }
     }
 }
